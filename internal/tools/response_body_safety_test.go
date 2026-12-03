@@ -129,6 +129,7 @@ var registeredResponseBodyTypes = []reflect.Type{
 	reflect.TypeOf(boxDocumentOutput{}),                                // box_remove_document
 	reflect.TypeOf(uploadDocumentOutput{}),                             // upload_document
 	reflect.TypeOf(updateDocumentOutput{}),                             // update_document
+	reflect.TypeOf(archiveDocumentsOutput{}),                           // archive_documents
 }
 
 // jsonMarshalerType is the reflect.Type of the standard library's

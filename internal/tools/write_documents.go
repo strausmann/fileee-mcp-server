@@ -356,6 +356,11 @@ type updateDocumentInput struct {
 	ID string `json:"id"`
 	// Title, if set, replaces the document's title.
 	Title *string `json:"title,omitempty"`
+	// Read, if set, updates the document's read/archived status
+	// (true = archived / removed from Dashboard, false = in Dashboard).
+	Read *bool `json:"read,omitempty"`
+	// Reviewed, if set, updates whether the document is marked reviewed.
+	Reviewed *bool `json:"reviewed,omitempty"`
 }
 
 // updateDocumentOutput is update_document's structured result. It
@@ -372,16 +377,27 @@ type updateDocumentOutput struct {
 	untrustedTextField
 	// ID is the updated document's ID, unchanged by this call.
 	ID string `json:"id"`
+	// Read is the document's read/archived status after the update.
+	Read *bool `json:"read,omitempty"`
+	// Reviewed is the document's reviewed status after the update.
+	Reviewed *bool `json:"reviewed,omitempty"`
 }
 
-// applyDocumentTitlePatch applies in's supplied (non-nil) Title onto
-// cur — the "merge" half of update_document's patch/merge shape,
-// analogous to applyContactPatch (write.go) but for the single field
-// this tool's YAGNI scope covers. in.Title == nil leaves cur.Attributes.Title
-// entirely untouched.
+// applyDocumentTitlePatch applies in's supplied (non-nil) Title, Read, and
+// Reviewed fields onto cur — the "merge" half of update_document's
+// patch/merge shape, analogous to applyContactPatch (write.go). Nil fields
+// leave the existing attributes on cur untouched.
 func applyDocumentTitlePatch(cur *fileee.Document, in updateDocumentInput) {
 	if in.Title != nil {
 		cur.Attributes.Title = *in.Title
+	}
+	if in.Read != nil {
+		v := *in.Read
+		cur.Attributes.Read = &v
+	}
+	if in.Reviewed != nil {
+		v := *in.Reviewed
+		cur.Attributes.Reviewed = &v
 	}
 }
 
@@ -410,7 +426,11 @@ func applyDocumentTitlePatch(cur *fileee.Document, in updateDocumentInput) {
 // updateDocumentOutput (see that type's own doc comment above).
 func updateDocumentResult(boundary string, upd *fileee.Document) (*mcp.CallToolResult, updateDocumentOutput) {
 	result := wrapUntrustedLinesWithBoundary(boundary, []string{upd.Attributes.Title})
-	out := updateDocumentOutput{ID: upd.ID}
+	out := updateDocumentOutput{
+		ID:       upd.ID,
+		Read:     upd.Attributes.Read,
+		Reviewed: upd.Attributes.Reviewed,
+	}
 	attachUntrustedStructured(result, &out, &out.UntrustedText)
 	return result, out
 }
@@ -483,8 +503,106 @@ func updateDocumentHandler(p *clientpool.Pool, logger *slog.Logger) mcp.ToolHand
 	}
 }
 
-// registerDocumentWriteTools mounts upload_document and update_document
-// onto s — called once from registerWriteTools (write.go), the same
+const maxArchiveBatch = 200
+
+func isUnsafeDocumentID(id string) bool {
+	return strings.ContainsAny(id, "/\\?#") || strings.Contains(id, "..")
+}
+
+type archiveDocumentsInput struct {
+	IDs      []string `json:"ids" jsonschema:"document IDs to archive or unarchive (1 to 200 per call)"`
+	Archived *bool    `json:"archived,omitempty" jsonschema:"target archived state (default true = archive / remove from Dashboard, false = return to Dashboard)"`
+}
+
+type archiveDocumentFailure struct {
+	ID    string `json:"id"`
+	Error string `json:"error"`
+}
+
+type archiveDocumentsOutput struct {
+	Archived       bool                     `json:"archived"`
+	UpdatedIDs     []string                 `json:"updatedIds"`
+	AlreadyInState []string                 `json:"alreadyInState,omitempty"`
+	Failed         []archiveDocumentFailure `json:"failed,omitempty"`
+}
+
+func archiveDocumentsFromService(ctx context.Context, service documentUpdateService, in archiveDocumentsInput) (*mcp.CallToolResult, archiveDocumentsOutput, error) {
+	target := true
+	if in.Archived != nil {
+		target = *in.Archived
+	}
+	out := archiveDocumentsOutput{
+		Archived:   target,
+		UpdatedIDs: make([]string, 0, len(in.IDs)),
+	}
+	seen := make(map[string]struct{}, len(in.IDs))
+	for _, id := range in.IDs {
+		if err := ctx.Err(); err != nil {
+			return nil, archiveDocumentsOutput{}, fmt.Errorf("fileee-mcp: tools: %s: %w", ToolArchiveDocuments, err)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+
+		cur, err := service.Get(ctx, id)
+		if err != nil {
+			kind, _ := classifyErr(err)
+			out.Failed = append(out.Failed, archiveDocumentFailure{ID: id, Error: kind})
+			continue
+		}
+		if cur.Attributes.Read != nil && *cur.Attributes.Read == target {
+			out.AlreadyInState = append(out.AlreadyInState, id)
+			continue
+		}
+		v := target
+		cur.Attributes.Read = &v
+		if _, err := service.Update(ctx, cur); err != nil {
+			kind, _ := classifyErr(err)
+			out.Failed = append(out.Failed, archiveDocumentFailure{ID: id, Error: kind})
+			continue
+		}
+		out.UpdatedIDs = append(out.UpdatedIDs, id)
+	}
+	return &mcp.CallToolResult{}, out, nil
+}
+
+func archiveDocumentsHandler(p *clientpool.Pool, logger *slog.Logger) mcp.ToolHandlerFor[archiveDocumentsInput, archiveDocumentsOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in archiveDocumentsInput) (*mcp.CallToolResult, archiveDocumentsOutput, error) {
+		start := time.Now()
+		logToolStart(ctx, logger, ToolArchiveDocuments, slog.Int("count", len(in.IDs)))
+
+		if len(in.IDs) == 0 {
+			err := fmt.Errorf("fileee-mcp: tools: %s: ids must not be empty", ToolArchiveDocuments)
+			logToolEnd(ctx, logger, ToolArchiveDocuments, start, "", 0, err)
+			return nil, archiveDocumentsOutput{}, err
+		}
+		if len(in.IDs) > maxArchiveBatch {
+			err := fmt.Errorf("fileee-mcp: tools: %s: at most %d ids allowed per call (got %d)", ToolArchiveDocuments, maxArchiveBatch, len(in.IDs))
+			logToolEnd(ctx, logger, ToolArchiveDocuments, start, "", 0, err)
+			return nil, archiveDocumentsOutput{}, err
+		}
+		for _, id := range in.IDs {
+			if strings.TrimSpace(id) == "" || isUnsafeDocumentID(id) {
+				err := fmt.Errorf("fileee-mcp: tools: %s: each id must be a non-empty valid document ID", ToolArchiveDocuments)
+				logToolEnd(ctx, logger, ToolArchiveDocuments, start, "", 0, err)
+				return nil, archiveDocumentsOutput{}, err
+			}
+		}
+
+		client, err := clientFor(ctx, p)
+		if err != nil {
+			logToolEnd(ctx, logger, ToolArchiveDocuments, start, "", 0, err)
+			return nil, archiveDocumentsOutput{}, err
+		}
+		result, out, err := archiveDocumentsFromService(ctx, client.Documents, in)
+		logToolEnd(ctx, logger, ToolArchiveDocuments, start, updateDocumentEndpoint, len(out.UpdatedIDs), err)
+		return result, out, err
+	}
+}
+
+// registerDocumentWriteTools mounts upload_document, update_document, and
+// archive_documents onto s — called once from registerWriteTools (write.go), the same
 // call site registers create_reminder/update_reminder and
 // box_add_document/box_remove_document from. Split into its own
 // function (rather than inlined into registerWriteTools) so this file
@@ -516,15 +634,13 @@ func registerDocumentWriteTools(s *mcp.Server, p *clientpool.Pool, maxUploadByte
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: ToolUpdateDocument,
-		Description: "Update an existing document's title in the calling user's Fileee account. " +
-			"This is a patch/merge: pass title to change it — omit it to leave the title " +
-			"unchanged. Returns the document's ID, and its title (the new one if you set it, " +
-			"otherwise the unchanged existing one) as clearly marked, untrusted text, since it " +
-			"was supplied by the document itself or extracted from it, not written by the account " +
-			"holder. Use list_documents/search_documents or get_document first to find the " +
-			"document's ID. It does not create a new document — use it only on a document ID that " +
-			"already exists, and only to change the title; other document fields are not " +
-			"supported by this tool.",
+		Description: "Update an existing document's title, read (archived) status, or reviewed " +
+			"status in the calling user's Fileee account. This is a patch/merge: pass any of " +
+			"title, read (true = archive / remove from Dashboard, false = return to Dashboard), " +
+			"or reviewed to change it — omit a field to leave it unchanged. Returns the document's " +
+			"ID, updated read/reviewed flags, and its title as clearly marked, untrusted text. Use " +
+			"list_documents/search_documents or get_document first to find the document's ID. It " +
+			"does not create or delete a document.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Update document",
 			ReadOnlyHint:    false,
@@ -532,4 +648,19 @@ func registerDocumentWriteTools(s *mcp.Server, p *clientpool.Pool, maxUploadByte
 			IdempotentHint:  true,
 		},
 	}, updateDocumentHandler(p, logger))
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name: ToolArchiveDocuments,
+		Description: "Archive or unarchive up to 200 documents in the calling user's Fileee account " +
+			"by updating each document's read flag individually (archived=true archives / removes " +
+			"from Dashboard; archived=false returns documents to Dashboard). Returns updatedIds, " +
+			"alreadyInState, and any classified per-document failures without leaking raw backend " +
+			"error text. Idempotent and safe to repeat; it never deletes documents.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Archive documents",
+			ReadOnlyHint:    false,
+			DestructiveHint: boolPtr(true),
+			IdempotentHint:  true,
+		},
+	}, archiveDocumentsHandler(p, logger))
 }

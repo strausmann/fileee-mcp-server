@@ -9,11 +9,11 @@ Benutzer (Always allow / Needs approval / Blocked), nicht der Server. Details un
 [ADR-0018](adr/0018-werkzeug-freigabe-und-client-steuerung.md) (löst
 [ADR-0011](adr/0011-capability-gating.md)s serverseitiges Capability-Gating ab).
 
-Der heutige Stand: **32 lesende fileee-Werkzeuge** (unten nach Sachgebiet gruppiert) plus **8
+Der heutige Stand: **32 lesende fileee-Werkzeuge** (unten nach Sachgebiet gruppiert) plus **9
 schreibende fileee-Werkzeuge** (eigener Abschnitt weiter unten, ebenfalls nach Sachgebiet
 gruppiert) plus **4 operative Werkzeuge**, die keine Fileee-Daten berühren (`get_runtime_stats`,
 `get_tool_manifest`, `self_check`, `whoami`; siehe deren eigene Beschreibung im Code, nicht Teil
-einer der beiden Gruppierungen nach Sachgebiet) — **44 Werkzeuge** insgesamt. Jede Zusammenfassung
+einer der beiden Gruppierungen nach Sachgebiet) — **45 Werkzeuge** insgesamt. Jede Zusammenfassung
 fasst die Beschreibung zusammen, die das jeweilige Werkzeug selbst im Code trägt (die eigentliche
 Quelle) — sie erfindet nichts Neues. Teilende und löschende Werkzeuge existieren noch nicht und
 entstehen in künftigen Umsetzungsschritten (siehe README, Abschnitt „Werkzeuge").
@@ -82,9 +82,9 @@ und Erfolg zurück).
 
 | Werkzeug | Was es tut und was nicht |
 |---|---|
-| `list_documents` | Listet Dokumente, zuletzt geänderte zuerst, mit ID und Metadaten (Status, Typ, Zeitstempel); der Titel steht getrennt gerahmt im Text. |
+| `list_documents` | Listet Dokumente, zuletzt geänderte zuerst, optional gefiltert nach `read` (`false` = Dashboard/unarchiviert, `true` = archiviert), mit ID und Metadaten (Status, Typ, `read`, `reviewed`, Zeitstempel); der Titel steht getrennt gerahmt im Text. |
 | `search_documents` | Volltextsuche über Dokumente, liefert nur Trefferzahl und IDs (relevanteste zuerst) — **keine** Titel, keine sonstigen Metadaten (go-fileees `Documents.Search` liefert selbst nichts anderes). |
-| `get_document` | Lädt ein Dokument per Kennung: Metadaten, Seitenanzahl, Schlagwort-Kennungen, Titel gerahmt. Gibt **nicht** die Datei selbst zurück (dafür `get_document_pdf`) und sucht **nicht** nach Titel. |
+| `get_document` | Lädt ein Dokument per Kennung: Metadaten (inkl. `read`, `reviewed`), Seitenanzahl, Schlagwort-Kennungen, Titel gerahmt. Gibt **nicht** die Datei selbst zurück (dafür `get_document_pdf`) und sucht **nicht** nach Titel. |
 | `sync_documents` | Gleicht Dokumente inkrementell ab (Cursor-basiert): geänderte/neue Dokumente strukturiert, gelöschte IDs, neuer Cursor, Titel gerahmt. Nimmt **keinen** Cursor eines anderen Abgleich-Werkzeugs entgegen und sucht **nicht** nach Titel. |
 | `list_document_conversations` | Listet die Konversationen, in denen ein Dokument geteilt wurde (Kennung, Typ, Art, Teilnehmerzahl), Betreff gerahmt. Gibt **keine** Teilnehmernamen oder Nachrichteninhalte zurück und sucht **nicht** nach Dokumenttitel. |
 
@@ -203,7 +203,8 @@ Schritt).
 | Werkzeug | Hinweise | Was es tut und was nicht |
 |---|---|---|
 | `upload_document` | destructive: nein · idempotent: nein | Lädt ein neues Dokument hoch. Pass `title` und `contentBase64` (beide Pflicht) — `contentBase64` sind die rohen Dateibytes, base64-kodiert (MCP-Aufrufe sind textbasiert). Gibt die neue Dokument-ID zurück. Erkennt der Server den Inhalt als bereits vorhandenes Dokument, wird das als `isDuplicate: true` mit der ID des BESTEHENDEN Dokuments gemeldet — kein Fehler; `isDuplicate` prüfen statt anzunehmen, dass jeder erfolgreiche Aufruf ein neues Dokument erzeugt hat. Wird abgelehnt, wenn der dekodierte Inhalt das konfigurierte Upload-Größenlimit (`FILEEE_MAX_UPLOAD_BYTES`) überschreitet — bereits anhand der kodierten Länge, bevor überhaupt dekodiert wird. Gibt **keinen** Titel zurück (siehe Tabelle „KEINEN fremdbestimmten Text" oben) — dafür anschließend `get_document`/`list_documents` nutzen. |
-| `update_document` | destructive: ja · idempotent: ja | Patch/Merge, aber ausschließlich für den Titel: `title` übergeben, um ihn zu ändern, weglassen, um ihn unverändert zu lassen. Gibt Dokument-ID und Titel (neu gesetzt oder unverändert) gerahmt zurück. Erst `list_documents`/`search_documents` oder `get_document` nutzen, um die ID zu finden. Legt **kein** neues Dokument an, und ändert **ausschließlich** den Titel — andere Dokumentfelder unterstützt dieses Werkzeug nicht. |
+| `update_document` | destructive: ja · idempotent: ja | Patch/Merge für Titel, `read` (`true` = archivieren / aus Dashboard entfernen, `false` = zurück ins Dashboard) und `reviewed`: nur übergebene Felder ändern sich, ausgelassene bleiben unverändert. Gibt Dokument-ID, aktuelle `read`/`reviewed`-Flags und Titel (neu gesetzt oder unverändert) gerahmt zurück. Erst `list_documents`/`search_documents` oder `get_document` nutzen, um die ID zu finden. Legt **kein** neues Dokument an und löscht nicht. |
+| `archive_documents` | destructive: ja · idempotent: ja | Archiviert oder de-archiviert bis zu 200 Dokumente anhand ihrer IDs (`archived: true` Default = aus dem Dashboard entfernen, `archived: false` = zurück ins Dashboard), indem je Dokument `read` aktualisiert wird. Gibt `updatedIds`, `alreadyInState` und klassifizierte Fehler (`failed`) ohne rohe Backend-Fehlertexte zurück. Löscht **keine** Dokumente. |
 
 ## Wie fremdbestimmter Text gerahmt wird
 

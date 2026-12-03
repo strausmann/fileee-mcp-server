@@ -561,7 +561,7 @@ func TestUploadDocumentHandlerLehntJedenUploadAbWennLimitNullIst(t *testing.T) {
 }
 
 func TestUpdateDocumentInputFeldlisteIstAbgeschlossen(t *testing.T) {
-	want := []string{"ID", "Title"}
+	want := []string{"ID", "Title", "Read", "Reviewed"}
 	got := fieldNames(updateDocumentInput{})
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("updateDocumentInput-Feldliste = %v, want %v", got, want)
@@ -575,7 +575,7 @@ func TestUpdateDocumentOutputFeldlisteIstAbgeschlossen(t *testing.T) {
 	// CallToolResult.StructuredContent.
 	// Einzige Ausnahme: das eingebettete untrustedTextField (ADR-0021) —
 	// es trägt den Titel ausschliesslich gerahmt.
-	want := []string{"untrustedTextField", "ID"}
+	want := []string{"untrustedTextField", "ID", "Read", "Reviewed"}
 	got := fieldNames(updateDocumentOutput{})
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("updateDocumentOutput-Feldliste = %v, want %v", got, want)
@@ -879,5 +879,200 @@ func TestUpdateDocumentHandlerLaesstEineGueltigeKennungBisZuClientForDurch(t *te
 	}
 	if !strings.Contains(err.Error(), "no verified identity") {
 		t.Errorf("Fehlermeldung %q nennt nicht, dass keine verifizierte Identitaet im Kontext war", err.Error())
+	}
+}
+
+func TestUpdateDocumentPatchReadAndReviewed(t *testing.T) {
+	f := false
+	tr := true
+	service := &fakeDocumentUpdateService{
+		getResult: &fileee.Document{
+			ID: "doc-1",
+			Attributes: fileee.DocumentAttributes{
+				Title:    "Rechnung",
+				Read:     &f,
+				Reviewed: &f,
+			},
+		},
+	}
+
+	_, out, err := updateDocumentFromService(context.Background(), service, updateDocumentInput{
+		ID:       "doc-1",
+		Read:     &tr,
+		Reviewed: &tr,
+	})
+	if err != nil {
+		t.Fatalf("updateDocumentFromService: %v", err)
+	}
+	if service.updateCalledWith.Attributes.Title != "Rechnung" {
+		t.Errorf("Title changed unexpectedly to %q", service.updateCalledWith.Attributes.Title)
+	}
+	if service.updateCalledWith.Attributes.Read == nil || !*service.updateCalledWith.Attributes.Read {
+		t.Errorf("Read = %v, want true", service.updateCalledWith.Attributes.Read)
+	}
+	if service.updateCalledWith.Attributes.Reviewed == nil || !*service.updateCalledWith.Attributes.Reviewed {
+		t.Errorf("Reviewed = %v, want true", service.updateCalledWith.Attributes.Reviewed)
+	}
+	if out.Read == nil || !*out.Read || out.Reviewed == nil || !*out.Reviewed {
+		t.Errorf("out = %+v, want Read=true and Reviewed=true", out)
+	}
+}
+
+func TestArchiveDocumentsInputAndOutputFeldliste(t *testing.T) {
+	if got, want := fieldNames(archiveDocumentsInput{}), []string{"IDs", "Archived"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("archiveDocumentsInput = %v, want %v", got, want)
+	}
+	if got, want := fieldNames(archiveDocumentsOutput{}), []string{"Archived", "UpdatedIDs", "AlreadyInState", "Failed"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("archiveDocumentsOutput = %v, want %v", got, want)
+	}
+}
+
+func TestArchiveDocumentsWerkzeugAnnotations(t *testing.T) {
+	var found *mcp.Tool
+	for _, tool := range registeredReadTools() {
+		if tool.Name == ToolArchiveDocuments {
+			found = tool
+		}
+	}
+	if found == nil {
+		t.Fatalf("Werkzeug %q wurde nicht angemeldet", ToolArchiveDocuments)
+	}
+	if found.Annotations == nil {
+		t.Fatalf("Werkzeug %q hat keine Annotations", ToolArchiveDocuments)
+	}
+	if found.Annotations.Title != "Archive documents" {
+		t.Errorf("Title = %q, want %q", found.Annotations.Title, "Archive documents")
+	}
+	if found.Annotations.ReadOnlyHint {
+		t.Error("ReadOnlyHint = true, want false")
+	}
+	if found.Annotations.DestructiveHint == nil || !*found.Annotations.DestructiveHint {
+		t.Errorf("DestructiveHint = %v, want true", found.Annotations.DestructiveHint)
+	}
+	if !found.Annotations.IdempotentHint {
+		t.Error("IdempotentHint = false, want true")
+	}
+}
+
+type fakeBatchDocumentUpdateService struct {
+	docs        map[string]*fileee.Document
+	getErrByID  map[string]error
+	updErrByID  map[string]error
+	updatedIDs  []string
+	getCallsFor []string
+}
+
+func (f *fakeBatchDocumentUpdateService) Get(_ context.Context, id string) (*fileee.Document, error) {
+	f.getCallsFor = append(f.getCallsFor, id)
+	if err, ok := f.getErrByID[id]; ok {
+		return nil, err
+	}
+	doc, ok := f.docs[id]
+	if !ok {
+		return nil, fileee.ErrNotFound
+	}
+	cp := *doc
+	return &cp, nil
+}
+
+func (f *fakeBatchDocumentUpdateService) Update(_ context.Context, doc *fileee.Document) (*fileee.Document, error) {
+	if err, ok := f.updErrByID[doc.ID]; ok {
+		return nil, err
+	}
+	f.updatedIDs = append(f.updatedIDs, doc.ID)
+	f.docs[doc.ID] = doc
+	return doc, nil
+}
+
+func TestArchiveDocumentsFromService(t *testing.T) {
+	f := false
+	tr := true
+	svc := &fakeBatchDocumentUpdateService{
+		docs: map[string]*fileee.Document{
+			"d1": {ID: "d1", Attributes: fileee.DocumentAttributes{Read: &f}},
+			"d2": {ID: "d2", Attributes: fileee.DocumentAttributes{Read: &tr}},
+			"d3": {ID: "d3", Attributes: fileee.DocumentAttributes{Read: &f}},
+			"d4": {ID: "d4", Attributes: fileee.DocumentAttributes{Read: &f}},
+		},
+		getErrByID: map[string]error{
+			"d3": &fileee.APIError{HTTPStatus: 404, Code: "NOT_FOUND", Message: "secret backend message"},
+		},
+		updErrByID: map[string]error{
+			"d4": errors.New("dial tcp: timeout"),
+		},
+	}
+
+	_, out, err := archiveDocumentsFromService(context.Background(), svc, archiveDocumentsInput{
+		IDs: []string{"d1", "d1", "d2", "d3", "d4"},
+	})
+	if err != nil {
+		t.Fatalf("archiveDocumentsFromService: %v", err)
+	}
+	if !out.Archived {
+		t.Error("Archived = false, want true")
+	}
+	if !reflect.DeepEqual(out.UpdatedIDs, []string{"d1"}) {
+		t.Errorf("UpdatedIDs = %v, want [d1]", out.UpdatedIDs)
+	}
+	if !reflect.DeepEqual(out.AlreadyInState, []string{"d2"}) {
+		t.Errorf("AlreadyInState = %v, want [d2]", out.AlreadyInState)
+	}
+	wantFailed := []archiveDocumentFailure{
+		{ID: "d3", Error: "fileee_error"},
+		{ID: "d4", Error: "error"},
+	}
+	if !reflect.DeepEqual(out.Failed, wantFailed) {
+		t.Errorf("Failed = %+v, want %+v", out.Failed, wantFailed)
+	}
+	if strings.Contains(fmt.Sprint(out.Failed), "secret backend message") {
+		t.Error("Failed leaked raw backend error message")
+	}
+	if !reflect.DeepEqual(svc.updatedIDs, []string{"d1"}) {
+		t.Errorf("Update called for %v, want only [d1]", svc.updatedIDs)
+	}
+
+	// Unarchive d1 (Archived: false)
+	_, out2, err := archiveDocumentsFromService(context.Background(), svc, archiveDocumentsInput{
+		IDs:      []string{"d1"},
+		Archived: &f,
+	})
+	if err != nil {
+		t.Fatalf("unarchive: %v", err)
+	}
+	if out2.Archived {
+		t.Error("out2.Archived = true, want false")
+	}
+	if !reflect.DeepEqual(out2.UpdatedIDs, []string{"d1"}) {
+		t.Errorf("out2.UpdatedIDs = %v, want [d1]", out2.UpdatedIDs)
+	}
+	if svc.docs["d1"].Attributes.Read == nil || *svc.docs["d1"].Attributes.Read {
+		t.Errorf("d1.Read = %v, want false", svc.docs["d1"].Attributes.Read)
+	}
+}
+
+func TestArchiveDocumentsHandlerValidationBeforeClientFor(t *testing.T) {
+	handler := archiveDocumentsHandler(nil, discardLogger())
+
+	if _, _, err := handler(context.Background(), nil, archiveDocumentsInput{}); err == nil {
+		t.Fatal("expected error for empty ids")
+	}
+
+	tooMany := make([]string, maxArchiveBatch+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("doc-%d", i)
+	}
+	if _, _, err := handler(context.Background(), nil, archiveDocumentsInput{IDs: tooMany}); err == nil {
+		t.Fatal("expected error for > maxArchiveBatch ids")
+	}
+
+	for _, bad := range []string{"  ", "abc/def", "../etc", "id?x=1", "id#frag"} {
+		if _, _, err := handler(context.Background(), nil, archiveDocumentsInput{IDs: []string{bad}}); err == nil {
+			t.Errorf("expected validation error for id %q", bad)
+		}
+	}
+
+	_, _, err := handler(context.Background(), nil, archiveDocumentsInput{IDs: []string{"valid-doc-1"}})
+	if err == nil || !strings.Contains(err.Error(), "no verified identity") {
+		t.Errorf("expected clientFor no-verified-identity error, got: %v", err)
 	}
 }

@@ -361,6 +361,7 @@ var knownWriteTools = map[string]bool{
 	tools.ToolBoxRemoveDocument: true,
 	tools.ToolUploadDocument:    true,
 	tools.ToolUpdateDocument:    true,
+	tools.ToolArchiveDocuments:  true,
 }
 
 // newCoverageSession mountet den echten, mit RegisterAll angemeldeten

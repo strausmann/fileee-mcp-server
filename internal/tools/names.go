@@ -166,9 +166,14 @@ const (
 	// write_documents.go) — the eighth and final write-class tool from
 	// this spec, over *fileee.Client.Documents.Get/Update: a
 	// Get/apply/Update patch/merge, the same shape ToolUpdateContact/
-	// ToolUpdateReminder already establish, scoped by this spec's own
-	// YAGNI note to just the document's Title field.
+	// ToolUpdateReminder already establish, scoped to a document's
+	// Title, Read, and Reviewed fields.
 	ToolUpdateDocument = "update_document"
+
+	// ToolArchiveDocuments is archive_documents' registered name
+	// (write_documents.go) — archives or unarchives a batch of documents
+	// via Get/Update on Attributes.Read.
+	ToolArchiveDocuments = "archive_documents"
 )
 
 // registeredReadTools mounts RegisterAll onto a throwaway server and reads

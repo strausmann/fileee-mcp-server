@@ -1022,3 +1022,75 @@ func TestCreateReminderReturnsForeignTextInBothChannelsOverASession(t *testing.T
 		t.Error("Content[1] does not end with the untrustedText block")
 	}
 }
+
+func TestListDocumentsReadFilterSetsQueryCriterion(t *testing.T) {
+	var capturedBody map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/f/start", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("POST /api/f/existent", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"existent":true,"twoFactorAuthEnabled":false}`))
+	})
+	mux.HandleFunc("POST /api/f/login", func(w http.ResponseWriter, _ *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "JSESSIONID", Value: "sess"})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"loggedIn":true}`))
+	})
+	mux.HandleFunc("GET /api/f/user-session", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"authorized":true,"secondsBlocked":0}`))
+	})
+	mux.HandleFunc("POST /api/documents/rest/query", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &capturedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"rows":[{"id":"doc-1","status":"CLASSIFIED","attributes":{"data":{"read":{"value":false,"type":"BOOLEAN"},"reviewed":{"value":true,"type":"BOOLEAN"}}}}],"totalRows":1}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	pool := testPool(t, srv.URL, accounts.NewSingle(fileee.Credentials{Username: "alice@example.invalid", Password: "pw"}))
+	mcpServer := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "0.0.0"}, nil)
+	tools.RegisterAll(mcpServer, pool, tools.ServerInfo{}, testLogger(t), testRec(t))
+	idp := testidp.New(t)
+	httpSrv := newGangwayServer(t, idp, mcpServer)
+	session := connectAs(t, httpSrv, idp, "any-subject")
+
+	res := mustCall(t, session, tools.ToolListDocuments, map[string]any{"read": false, "limit": 10})
+	criteria, _ := capturedBody["criteria"].([]any)
+	if len(criteria) != 1 {
+		t.Fatalf("criteria len = %d, want 1: %+v", len(criteria), capturedBody)
+	}
+	c, _ := criteria[0].(map[string]any)
+	field, _ := c["field"].(map[string]any)
+	if field["value"] != "DocumentField:DOCUMENT_INFORMATION__ISREAD" {
+		t.Errorf("field.value = %v, want DocumentField:DOCUMENT_INFORMATION__ISREAD", field["value"])
+	}
+	if fieldSI, _ := field["serializeInformation"].(map[string]any); fieldSI["type"] != "Enum" {
+		t.Errorf("field.serializeInformation.type = %v, want Enum", fieldSI["type"])
+	}
+	val, _ := c["value"].(map[string]any)
+	if val["value"] != false {
+		t.Errorf("value.value = %v, want false", val["value"])
+	}
+	if valSI, _ := val["serializeInformation"].(map[string]any); valSI["type"] != "Boolean" {
+		t.Errorf("value.serializeInformation.type = %v, want Boolean", valSI["type"])
+	}
+
+	sc := res.StructuredContent.(map[string]any)
+	docs := sc["documents"].([]any)
+	first := docs[0].(map[string]any)
+	if first["read"] != false {
+		t.Errorf("structured read = %v, want false", first["read"])
+	}
+	if first["reviewed"] != true {
+		t.Errorf("structured reviewed = %v, want true", first["reviewed"])
+	}
+
+	// Omitting read sends empty criteria
+	mustCall(t, session, tools.ToolListDocuments, map[string]any{"limit": 10})
+	criteria2, _ := capturedBody["criteria"].([]any)
+	if len(criteria2) != 0 {
+		t.Errorf("criteria len when read omitted = %d, want 0", len(criteria2))
+	}
+}

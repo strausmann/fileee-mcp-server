@@ -415,6 +415,7 @@ func TestGetToolManifestMeldetSchreibwerkzeugeNichtAlsLesend(t *testing.T) {
 		ToolBoxRemoveDocument,
 		ToolUploadDocument,
 		ToolUpdateDocument,
+		ToolArchiveDocuments,
 	}
 	for _, name := range writeTools {
 		entry, ok := byName[name]

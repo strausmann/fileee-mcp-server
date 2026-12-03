@@ -33,7 +33,7 @@ import (
 // Testsuite). Diese feste Feldliste faengt jedes zusaetzliche Feld ab,
 // unabhaengig davon, ob es fremdbestimmten Text traegt oder nicht.
 func TestGetDocumentOutputFeldlisteIstAbgeschlossen(t *testing.T) {
-	want := []string{"untrustedTextField", "ID", "Status", "Type", "Created", "Modified", "PageCount", "TagIDs"}
+	want := []string{"untrustedTextField", "ID", "Status", "Type", "Read", "Reviewed", "Created", "Modified", "PageCount", "TagIDs"}
 	got := fieldNames(getDocumentOutput{})
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("getDocumentOutput-Feldliste = %v, want %v — ein neues Feld ist ein moeglicher Fremdtext-Leck und braucht eine bewusste Pruefung, nicht nur eine Anpassung dieser Liste", got, want)
@@ -415,5 +415,34 @@ func TestDocumentConversationsFromServiceZaehltNurTeilnehmer(t *testing.T) {
 	}
 	if !strings.Contains(text.Text, marker) {
 		t.Errorf("Textinhalt enthaelt nicht den fremdbestimmten Betreff (Erkennungswert fehlt): %q", text.Text)
+	}
+}
+
+func TestDocumentDetailAndSummaryIncludeReadAndReviewed(t *testing.T) {
+	f := false
+	tr := true
+	doc := fileee.Document{
+		ID:     "d1",
+		Status: "CLASSIFIED",
+		Attributes: fileee.DocumentAttributes{
+			Read:     &f,
+			Reviewed: &tr,
+		},
+	}
+
+	detail := documentDetail(&doc)
+	if detail.Read == nil || *detail.Read {
+		t.Errorf("detail.Read = %v, want false", detail.Read)
+	}
+	if detail.Reviewed == nil || !*detail.Reviewed {
+		t.Errorf("detail.Reviewed = %v, want true", detail.Reviewed)
+	}
+
+	summary := toDocumentSummary(doc)
+	if summary.Read == nil || *summary.Read {
+		t.Errorf("summary.Read = %v, want false", summary.Read)
+	}
+	if summary.Reviewed == nil || !*summary.Reviewed {
+		t.Errorf("summary.Reviewed = %v, want true", summary.Reviewed)
 	}
 }
